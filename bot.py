@@ -10,9 +10,6 @@ from requests.exceptions import Timeout  # Import Timeout exception
 TELEGRAM_BOT_TOKEN = 'TELEGRAM_BOT_TOKEN'
 TELEGRAM_CHANNEL_CHAT_ID = '@TELEGRAM_CHANNEL_CHAT_ID'
 
-# test
-# TELEGRAM_BOT_TOKEN = '6359966476:AAHVrcQXF-qj-PJfVfWqMDamw8qHGj1d51w'
-# TELEGRAM_CHANNEL_CHAT_ID = '@pooryasn_bot'
 
 def convert_to_persian_digits(number):
     persian_digits = {'0': '۰', '1': '۱', '2': '۲', '3': '۳', '4': '۴', '5': '۵', '6': '۶', '7': '۷', '8': '۸', '9': '۹'}
@@ -146,3 +143,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
