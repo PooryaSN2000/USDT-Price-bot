@@ -1,0 +1,20 @@
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Virtual environments and vendored packages
+venv/
+.venv/
+packages/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Backups, logs, and OS files
+*.bak
+*.log
+.DS_Store

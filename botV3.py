@@ -12,14 +12,20 @@ from telegram import Bot
 from telegram.constants import ParseMode # ### CHANGE ###: Import ParseMode for clarity
 from telegram.error import TelegramError
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 # --- Configuration ---
-# TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', 'YOUR_FALLBACK_TELEGRAM_BOT_TOKEN')
-# TELEGRAM_CHANNEL_CHAT_ID = os.getenv('TELEGRAM_CHANNEL_CHAT_ID', '@YOUR_FALLBACK_CHANNEL_ID')
+TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', 'YOUR_FALLBACK_TELEGRAM_BOT_TOKEN')
+TELEGRAM_CHANNEL_CHAT_ID = os.getenv('TELEGRAM_CHANNEL_CHAT_ID', '@YOUR_FALLBACK_CHANNEL_ID')
 
 
 # --- API and App settings ---
 # ... (rest of the config is the same)
-NOBITEX_STATS_URL = "https://apiv2.nobitex.ir/market/stats?srcCurrency=usdt,btc&dstCurrency=rls,usdt"
+NOBITEX_STATS_URL = "https://apiv2.nobitex.ir/market/stats?srcCurrency=usdt,btc,usdc&dstCurrency=rls,usdt"
 NOBITEX_HISTORY_URL = "https://apiv2.nobitex.ir/market/udf/history"
 EXCOINO_TRADES_URL = "https://user-api.excoino.com/v2/trades/USDT-IRR"
 
@@ -68,10 +74,41 @@ def escape_markdown_v2(text: str) -> str:
 # --- Core Logic: API Fetching Functions ---
 # These functions remain the same as before. I'm omitting them for brevity.
 # Just copy paste the `fetch_nobitex_data` and `fetch_excoino_data` functions from the previous code block.
+NOBITEX_MARKETS = (
+    ("usdt", "usdt-rls", "usdtIRT", 10.0),
+    ("usdc", "usdc-rls", "usdcIRT", 10.0),
+    ("btc", "btc-usdt", "btcusdt", 1.0),
+)
+
+
+def _extract_history(hist_res) -> tuple[list, list]:
+    """Extracts high and low arrays from a Nobitex UDF history response."""
+    if isinstance(hist_res, httpx.Response) and hist_res.status_code == 200:
+        data = hist_res.json()
+        if data.get("s") == "ok":
+            return data.get("h", []), data.get("l", [])
+    return [], []
+
+
+def _build_currency_stats(stat_data: dict, hist_res, stats_divisor: float = 1.0) -> CurrencyStats:
+    """Builds a CurrencyStats instance from Nobitex stats and UDF history responses."""
+    hist_high, hist_low = _extract_history(hist_res)
+    return CurrencyStats(
+        latest=convert_to_persian_digits('{:,.0f}'.format(float(stat_data.get("latest", 0)) / stats_divisor)),
+        day_low=convert_to_persian_digits('{:,.0f}'.format(float(stat_data.get("dayLow", 0)) / stats_divisor)),
+        day_high=convert_to_persian_digits('{:,.0f}'.format(float(stat_data.get("dayHigh", 0)) / stats_divisor)),
+        day_change=stat_data.get("dayChange", "0"),
+        weekly_low=convert_to_persian_digits('{:,.0f}'.format(min(hist_low[-7:]))) if hist_low else "N/A",
+        weekly_high=convert_to_persian_digits('{:,.0f}'.format(max(hist_high[-7:]))) if hist_high else "N/A",
+        monthly_low=convert_to_persian_digits('{:,.0f}'.format(min(hist_low))) if hist_low else "N/A",
+        monthly_high=convert_to_persian_digits('{:,.0f}'.format(max(hist_high))) if hist_high else "N/A",
+    )
+
+
 async def fetch_nobitex_data(client: httpx.AsyncClient) -> Optional[Dict[str, CurrencyStats]]:
     """Fetches and processes all required data from the Nobitex API."""
     try:
-        # 1. Fetch current stats (USDT & BTC)
+        # 1. Fetch current stats (USDT, USDC & BTC)
         stats_response = await client.get(NOBITEX_STATS_URL, timeout=API_TIMEOUT_SECONDS)
         stats_response.raise_for_status()
         stats_data = stats_response.json()
@@ -79,50 +116,34 @@ async def fetch_nobitex_data(client: httpx.AsyncClient) -> Optional[Dict[str, Cu
         if stats_data.get("status") != "ok":
             logging.warning("Nobitex stats API status not 'ok'. Response: %s", stats_data)
             return None
-        
-        stats = stats_data.get("stats", {})
-        usdt_rls = stats.get("usdt-rls", {})
-        btc_usdt = stats.get("btc-usdt", {})
 
-        # 2. Fetch historical data (USDT & BTC) concurrently
+        stats = stats_data.get("stats", {})
+        active_markets = [
+            (key, stats[stat_key], hist_symbol, divisor)
+            for key, stat_key, hist_symbol, divisor in NOBITEX_MARKETS
+            if stats.get(stat_key)
+        ]
+
+        # 2. Fetch historical data concurrently
         end_time = int(time.time())
         one_month_ago = end_time - (30 * 24 * 60 * 60)
-        
-        history_usdt_task = client.get(f"{NOBITEX_HISTORY_URL}?symbol=usdtIRT&resolution=D&from={one_month_ago}&to={end_time}", timeout=API_TIMEOUT_SECONDS)
-        history_btc_task = client.get(f"{NOBITEX_HISTORY_URL}?symbol=btcusdt&resolution=D&from={one_month_ago}&to={end_time}", timeout=API_TIMEOUT_SECONDS)
-        
-        history_responses = await asyncio.gather(history_usdt_task, history_btc_task, return_exceptions=True)
-        
-        usdt_hist_res, btc_hist_res = history_responses
-        
-        usdt_hist_high = usdt_hist_res.json()['h'] if isinstance(usdt_hist_res, httpx.Response) and usdt_hist_res.status_code == 200 and usdt_hist_res.json().get('s') == 'ok' else []
-        usdt_hist_low = usdt_hist_res.json()['l'] if isinstance(usdt_hist_res, httpx.Response) and usdt_hist_res.status_code == 200 and usdt_hist_res.json().get('s') == 'ok' else []
-        btc_hist_high = btc_hist_res.json()['h'] if isinstance(btc_hist_res, httpx.Response) and btc_hist_res.status_code == 200 and btc_hist_res.json().get('s') == 'ok' else []
-        btc_hist_low = btc_hist_res.json()['l'] if isinstance(btc_hist_res, httpx.Response) and btc_hist_res.status_code == 200 and btc_hist_res.json().get('s') == 'ok' else []
+
+        history_tasks = [
+            client.get(
+                f"{NOBITEX_HISTORY_URL}?symbol={hist_symbol}&resolution=D&from={one_month_ago}&to={end_time}",
+                timeout=API_TIMEOUT_SECONDS,
+            )
+            for _, _, hist_symbol, _ in active_markets
+        ]
+        history_responses = await asyncio.gather(*history_tasks, return_exceptions=True)
 
         # 3. Compile stats into dataclasses
-        nobitex_usdt = CurrencyStats(
-            latest=convert_to_persian_digits('{:,.0f}'.format(float(usdt_rls.get("latest", 0)) / 10)),
-            day_low=convert_to_persian_digits('{:,.0f}'.format(float(usdt_rls.get("dayLow", 0)) / 10)),
-            day_high=convert_to_persian_digits('{:,.0f}'.format(float(usdt_rls.get("dayHigh", 0)) / 10)),
-            day_change=usdt_rls.get("dayChange", "0"),
-            weekly_low=convert_to_persian_digits('{:,.0f}'.format(min(usdt_hist_low[-7:]))) if usdt_hist_low else "N/A",
-            weekly_high=convert_to_persian_digits('{:,.0f}'.format(max(usdt_hist_high[-7:]))) if usdt_hist_high else "N/A",
-            monthly_low=convert_to_persian_digits('{:,.0f}'.format(min(usdt_hist_low))) if usdt_hist_low else "N/A",
-            monthly_high=convert_to_persian_digits('{:,.0f}'.format(max(usdt_hist_high))) if usdt_hist_high else "N/A",
-        )
-        nobitex_btc = CurrencyStats(
-            latest=convert_to_persian_digits('{:,.0f}'.format(float(btc_usdt.get("latest", 0)))),
-            day_low=convert_to_persian_digits('{:,.0f}'.format(float(btc_usdt.get("dayLow", 0)))),
-            day_high=convert_to_persian_digits('{:,.0f}'.format(float(btc_usdt.get("dayHigh", 0)))),
-            day_change=btc_usdt.get("dayChange", "0"),
-            weekly_low=convert_to_persian_digits('{:,.0f}'.format(min(btc_hist_low[-7:]))) if btc_hist_low else "N/A",
-            weekly_high=convert_to_persian_digits('{:,.0f}'.format(max(btc_hist_high[-7:]))) if btc_hist_high else "N/A",
-            monthly_low=convert_to_persian_digits('{:,.0f}'.format(min(btc_hist_low))) if btc_hist_low else "N/A",
-            monthly_high=convert_to_persian_digits('{:,.0f}'.format(max(btc_hist_high))) if btc_hist_high else "N/A",
-        )
+        result = {
+            key: _build_currency_stats(stat_data, hist_res, stats_divisor=divisor)
+            for (key, stat_data, _, divisor), hist_res in zip(active_markets, history_responses)
+        }
         logging.info("Successfully fetched and processed data from Nobitex.")
-        return {"usdt": nobitex_usdt, "btc": nobitex_btc}
+        return result
     except httpx.RequestError as e:
         logging.error("HTTP request to Nobitex API failed: %s", e)
         return None
@@ -158,6 +179,28 @@ async def fetch_excoino_data(client: httpx.AsyncClient) -> Optional[ExcoinoStats
 
 # --- Message Formatting and Sending ---
 
+def _format_nobitex_section(stats: CurrencyStats, source_label: str, unit: str) -> str:
+    """Formats a Nobitex currency stats block in MarkdownV2."""
+    ARROW_UP, ARROW_DOWN = "▲", "▼"
+    ARROW_UP_C, ARROW_DOWN_C = "📈", "📉"
+    MONEY_BAG = "💰"
+
+    try:
+        day_change_float = float(stats.day_change)
+        change_emoji = ARROW_UP_C if day_change_float >= 0 else ARROW_DOWN_C
+    except ValueError:
+        change_emoji = ""
+
+    return (
+        f"🔵 *{source_label}*\n"
+        f"{MONEY_BAG} قیمت لحظه‌ای: *{escape_markdown_v2(stats.latest)} {unit}*\n"
+        f"{change_emoji} تغییر ۲۴ ساعت: %{escape_markdown_v2(stats.day_change)}\n"
+        f" {ARROW_DOWN} {escape_markdown_v2(stats.day_low)} / {ARROW_UP} {escape_markdown_v2(stats.day_high)} \\(۲۴ ساعت\\)\n"
+        f" {ARROW_DOWN} {escape_markdown_v2(stats.weekly_low)} / {ARROW_UP} {escape_markdown_v2(stats.weekly_high)} \\(۷ روز\\)\n"
+        f" {ARROW_DOWN} {escape_markdown_v2(stats.monthly_low)} / {ARROW_UP} {escape_markdown_v2(stats.monthly_high)} \\(۳۰ روز\\)\n"
+    )
+
+
 def format_combined_message(
     nobitex_data: Optional[Dict[str, CurrencyStats]],
     excoino_data: Optional[ExcoinoStats]
@@ -167,8 +210,7 @@ def format_combined_message(
         return "اشکال در دریافت اطلاعات از هر دو صرافی\\. لطفا بعدا تلاش کنید\\."
 
     # Emojis
-    CLOCK, MONEY_BAG, ARROW_UP, ARROW_DOWN = "🕒", "💰", "▲", "▼"
-    ARROW_UP_C, ARROW_DOWN_C = "📈", "📉"
+    CLOCK, MONEY_BAG = "🕒", "💰"
     DOLLAR_SIGN, BTC_SYMBOL = "💵", "₿"
     
     now_jalali = jdatetime.datetime.now()
@@ -178,47 +220,24 @@ def format_combined_message(
     message_parts = [f"{CLOCK} {escape_markdown_v2(time_str)}\n\n*\\-\\-\\- قیمت USDT \\(دلار\\) {DOLLAR_SIGN} \\-\\-\\-*\n"]
     
     if nobitex_data and "usdt" in nobitex_data:
-        usdt = nobitex_data["usdt"]
-        day_change_float = float(usdt.day_change)
-        change_emoji = ARROW_UP_C if day_change_float >= 0 else ARROW_DOWN_C
-        change_str = usdt.day_change
-        
-        message_parts.append(
-            f"🔵 *نوبیتکس*\n"
-            f"{MONEY_BAG} قیمت لحظه‌ای: *{escape_markdown_v2(usdt.latest)} تومان*\n"
-            f"{change_emoji} تغییر ۲۴ ساعت: %{escape_markdown_v2(change_str)}\n"
-            f" {ARROW_DOWN} {escape_markdown_v2(usdt.day_low)} / {ARROW_UP} {escape_markdown_v2(usdt.day_high)} \\(۲۴ ساعت\\)\n"
-            f" {ARROW_DOWN} {escape_markdown_v2(usdt.weekly_low)} / {ARROW_UP} {escape_markdown_v2(usdt.weekly_high)} \\(۷ روز\\)\n"
-            f" {ARROW_DOWN} {escape_markdown_v2(usdt.monthly_low)} / {ARROW_UP} {escape_markdown_v2(usdt.monthly_high)} \\(۳۰ روز\\)\n"
-        )
+        message_parts.append(_format_nobitex_section(nobitex_data["usdt"], "نوبیتکس", "تومان"))
     
     if excoino_data:
         message_parts.append(
             f"\n🟠 *اکسکوینـــو*\n"
             f"{MONEY_BAG} آخرین معامله: *{escape_markdown_v2(excoino_data.latest_price)} تومان*\n"
         )
+
+    if nobitex_data and "usdc" in nobitex_data:
+        message_parts.append(f"\n\n*\\-\\-\\- قیمت USDC \\(یو‌اس‌دی کوین\\) {DOLLAR_SIGN} \\-\\-\\-*\n")
+        message_parts.append(_format_nobitex_section(nobitex_data["usdc"], "نوبیتکس", "تومان"))
     
     if nobitex_data and "btc" in nobitex_data:
-        btc = nobitex_data["btc"]
-        day_change_float = float(btc.day_change)
-        change_emoji = ARROW_UP_C if day_change_float >= 0 else ARROW_DOWN_C
-        change_str = btc.day_change
-        
-        message_parts.append(
-            f"\n\n*\\-\\-\\- قیمت Bitcoin {BTC_SYMBOL} \\-\\-\\-*\n"  # Fixed: Escaped dashes
-            f"🔵 *نوبیتکس \\(USDT\\)*\n"
-            f"{MONEY_BAG} قیمت لحظه‌ای: *{escape_markdown_v2(btc.latest)} دلار*\n"
-            f"{change_emoji} تغییر ۲۴ ساعت: %{escape_markdown_v2(change_str)}\n"
-            f" {ARROW_DOWN} {escape_markdown_v2(btc.day_low)} / {ARROW_UP} {escape_markdown_v2(btc.day_high)} \\(۲۴ ساعت\\)\n"
-            f" {ARROW_DOWN} {escape_markdown_v2(btc.weekly_low)} / {ARROW_UP} {escape_markdown_v2(btc.weekly_high)} \\(۷ روز\\)\n"
-            f" {ARROW_DOWN} {escape_markdown_v2(btc.monthly_low)} / {ARROW_UP} {escape_markdown_v2(btc.monthly_high)} \\(۳۰ روز\\)\n"
-        )
+        message_parts.append(f"\n\n*\\-\\-\\- قیمت Bitcoin {BTC_SYMBOL} \\-\\-\\-*\n")
+        message_parts.append(_format_nobitex_section(nobitex_data["btc"], "نوبیتکس \\(USDT\\)", "دلار"))
 
-    # Use a direct link instead of a mention to avoid parsing issues
-    # message_parts.append(f"\n\n[USDT\\_IRT\\_Live](https://t.me/USDT_IRT_Live)")
-    message_parts.append(f"\n\n[@USDT\\_IRT\\_Live]")
-
-    # message_parts.append(f"\n\n@USDT_IRT_Live)")
+    channel_id_escaped = escape_markdown_v2(TELEGRAM_CHANNEL_CHAT_ID)
+    message_parts.append(f"\n\n[{channel_id_escaped}]")
 
     return "".join(message_parts)
 
